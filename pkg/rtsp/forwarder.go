@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"tuya-ipc-terminal/pkg/core"
 	"tuya-ipc-terminal/pkg/utils"
@@ -25,8 +26,9 @@ type RTPForwarder struct {
 	mutex   sync.RWMutex
 
 	// RTP session info
-	videoSSRC uint32
-	audioSSRC uint32
+	videoSSRC        uint32
+	audioSSRC        uint32
+	audioPayloadType atomic.Uint32
 
 	// Packet count
 	firstVideoPacket bool
@@ -310,8 +312,21 @@ func (rf *RTPForwarder) ForwardAudioPacket(packet *rtp.Packet) {
 		return
 	}
 
-	// Serialize packet
-	data, err := packet.Marshal()
+	// Serialize audio using the payload format advertised in the RTSP SDP.
+	forwardedPacket := *packet
+	forwardedPacket.PayloadType = uint8(rf.audioPayloadType.Load())
+
+	// Tuya PCM (codecType 101) may be little-endian, while RTP L16
+	// requires big-endian 16-bit samples.
+	if forwardedPacket.PayloadType == 97 {
+		forwardedPacket.Payload = append([]byte(nil), packet.Payload...)
+		for i := 0; i+1 < len(forwardedPacket.Payload); i += 2 {
+			forwardedPacket.Payload[i], forwardedPacket.Payload[i+1] =
+				forwardedPacket.Payload[i+1], forwardedPacket.Payload[i]
+		}
+	}
+
+	data, err := forwardedPacket.Marshal()
 	if err != nil {
 		core.Logger.Error().Err(err).Msg("Error marshaling audio RTP packet")
 		return
@@ -349,6 +364,7 @@ func (rf *RTPForwarder) Stop() {
 	// Reset SSRCs
 	rf.videoSSRC = 0
 	rf.audioSSRC = 1
+	rf.audioPayloadType.Store(0)
 
 	// Reset first packet flags
 	rf.firstVideoPacket = true
